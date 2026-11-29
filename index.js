@@ -108,6 +108,21 @@ function padEndW(s, width) {
   return pad > 0 ? s + ' '.repeat(pad) : s
 }
 
+/** 列宽上限内的截断：超过 maxW 的部分换成 …。防止一行超长的卡名/状态（实测见过
+ *  298 列的状态行）把整表撑过 4KB、截断时把汇总行挤掉（2026-11-30 修）。 */
+function truncW(s, maxW) {
+  s = String(s)
+  if (displayWidth(s) <= maxW) return s
+  let w = 0, out = ''
+  for (const ch of s) {
+    const cw = charWidth(ch)
+    if (w + cw > maxW - 1) break
+    out += ch
+    w += cw
+  }
+  return `${out}…`
+}
+
 /** 超过 maxBytes 就按整行截断，尾部留标记。 */
 function capBytes(s, maxBytes = 4096) {
   if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s
@@ -273,13 +288,14 @@ function fmtTime(d) {
 
 function renderList(cards) {
   if (!cards.length) return '卡目录里没有匹配 filePattern 的卡。想要一张能直接落盘的卡骨架：what=template。'
-  const wName = Math.max(displayWidth('卡名'), ...cards.map((c) => displayWidth(c.name)))
-  const wStatus = Math.max(displayWidth('状态'), ...cards.map((c) => displayWidth(c.status + (c.inferred ? '?' : ''))))
+  const wName = Math.min(Math.max(displayWidth('卡名'), ...cards.map((c) => displayWidth(c.name))), 44)
+  const wStatus = Math.min(Math.max(displayWidth('状态'), ...cards.map((c) => displayWidth(truncW(c.status + (c.inferred ? '?' : ''), 28)))), 28)
   const header = `${padEndW('卡名', wName)}  ${padEndW('状态', wStatus)}  最后改动     报告`
   const rows = cards.map((c) => {
-    const st = c.status + (c.inferred ? '?' : '')
+    const st = truncW(c.status + (c.inferred ? '?' : ''), wStatus)
+    const name = truncW(c.name, wName)
     const report = c.reportExists ? basename(c.reportAbs) : '-'
-    return `${padEndW(c.name, wName)}  ${padEndW(st, wStatus)}  ${fmtTime(c.mtime)}   ${report}`
+    return `${padEndW(name, wName)}  ${padEndW(st, wStatus)}  ${fmtTime(c.mtime)}   ${report}`
   })
   const withReport = cards.filter((c) => c.reportExists).length
   const notStarted = cards.filter((c) => c.status === '未开工').length
@@ -313,9 +329,9 @@ function renderStale(cards, staleDays) {
   const cutoff = Date.now() - staleDays * 86_400_000
   const stale = cards.filter((c) => c.mtime.getTime() < cutoff && !c.reportExists)
   if (!stale.length) return `没有超过 ${staleDays} 天没动、又没报告的卡。（这类是「写完了没人跑」）`
-  const wName = Math.max(displayWidth('卡名'), ...stale.map((c) => displayWidth(c.name)))
+  const wName = Math.min(Math.max(displayWidth('卡名'), ...stale.map((c) => displayWidth(c.name))), 44)
   const rows = stale.map(
-    (c) => `${padEndW(c.name, wName)}  ${fmtTime(c.mtime)}   已搁置 ${Math.floor((Date.now() - c.mtime.getTime()) / 86_400_000)} 天`,
+    (c) => `${padEndW(truncW(c.name, wName), wName)}  ${fmtTime(c.mtime)}   已搁置 ${Math.floor((Date.now() - c.mtime.getTime()) / 86_400_000)} 天`,
   )
   return [`卡名${' '.repeat(wName - 4)}  最后改动     搁置`, ...rows].join('\n')
 }
@@ -394,7 +410,7 @@ export function runBoard(cfg, what, name) {
 }
 
 export const _internals = {
-  charWidth, displayWidth, padEndW, capBytes, resolveCardsDir,
+  charWidth, displayWidth, padEndW, truncW, capBytes, resolveCardsDir,
   sectionOf, firstMdPath, resolveReport, statusLineOf, goalOf, uncheckedOf,
   readCard, listCards, renderList, renderDetail, renderStale, findCard, fmtTime, cardTemplate,
 }
@@ -426,8 +442,10 @@ function buildStartupSnapshot(cfg) {
 }
 
 /** 监听 agent/created、agent/disposed：每个新会话注入一次看板快照（返回非空文本才记
- *  「给过」，卡目录没就绪时留着下次再试）。注册到 agent.ctx 的 effect 自己另存
- *  disposer（键 sessionId）——别人 dispose agent.ctx 不代表这张表干净了。 */
+ *  「给过」，卡目录没就绪时留着下次再试）。挂在 **agent 作用域**（root 上没有
+ *  systemPrompt 服务——真宿主实测，报告 §7.3）。注册到 agent.ctx 的 effect 自己
+ *  另存 disposer（键 sessionId）——别人 dispose agent.ctx 不代表这张表干净了。
+ *  注：「何时调工具」的常驻提示由 env-doctor 独占（报告 §7.4 定稿），本插件不含。 */
 function watchAgentsForInjection(root, { cfg, log, buildSnapshot }) {
   if (typeof root.on !== 'function') { log('宿主 ctx 没有 .on，跳过开场注入监听'); return null }
   const injected = new Set()
@@ -474,31 +492,6 @@ function watchAgentsForInjection(root, { cfg, log, buildSnapshot }) {
     perSession.clear()
     injected.clear()
   }
-}
-
-/** 常驻提示：告诉模型什么时候主动调 task_board（每轮都在，区别于一次性注入）。
- *  env-doctor 已注册覆盖两个工具的完整提示段；本段只保留 task_board 自己的行，
- *  单独安装本插件时提示依然成立。systemPrompt.section() 参数未实测，按任务卡
- *  §2.3 的指示退回已验证的 context() 形式。 */
-function registerToolHintsPrompt(root, { cfg, log }) {
-  try {
-    const sp = root.systemPrompt
-    if (!sp || typeof sp.context !== 'function') { log('宿主没有 systemPrompt.context，跳过常驻提示'); return null }
-    const fixed = [
-      '【任务看板工具】task_board 只读、无副作用，随时可调：',
-      '- 话题里出现 卡/任务/待办/进度/哪张没做完/谁卡住 → 先调 task_board，别凭印象说',
-      '- 用户只是聊天、打招呼、问概念 → 不要调',
-      '- 一次回答里同一工具最多调一次，结论要带上实测数字',
-      '用户也可以直接打 /board 自己看，不经过你。',
-    ].join('\n')
-    const dispose = sp.context({
-      name: 'task-board:tool-hints',
-      order: cfg.autoInjectOrder + 10,
-      interpolate: false,
-      text: () => fixed,
-    })
-    return typeof dispose === 'function' ? dispose : null
-  } catch (e) { log(`常驻提示注册失败：${e?.message ?? e}`); return null }
 }
 
 /* ───────────────────────── 插件入口 ───────────────────────── */
@@ -554,8 +547,6 @@ export function apply(ctx, config = {}) {
     else log('没注册命令：宿主没有 commands 服务')
     const watch = watchAgentsForInjection(ctx, { cfg, log, buildSnapshot: () => buildStartupSnapshot(cfg) })
     if (watch) disposers.push(watch)
-    const hints = registerToolHintsPrompt(ctx, { cfg, log })
-    if (hints) disposers.push(hints)
   } catch (e) { log(`apply 失败（已吞掉，功能可能不全）：${e?.message ?? e}`) }
   return () => { for (const d of disposers.reverse()) { try { d?.() } catch { /* 忽略 */ } } }
 }
