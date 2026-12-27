@@ -3,12 +3,14 @@
 # 📋 dsh-task-board
 
 **One agent call turns a folder of markdown task cards into a status board —**
-**which never started, which is running, which finished, which is stuck.**
+**which never started, which is running, which finished, which is stuck —
+or just one of those piles.**
 
 [![Platform](https://img.shields.io/badge/platform-cross--platform-0078d4)](https://github.com/Godward-Bound/dsh-task-board)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-3fb950)](https://github.com/Godward-Bound/dsh-task-board)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-8a63d2)](https://nodejs.org)
+[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.1%20%3C0.5.0-8a63d2)](https://github.com/deepseek-ai/deepseek-harness)
 
 [简体中文](README.md) · **English**
 
@@ -41,9 +43,21 @@ dsh plugin --profile desktop add github:Godward-Bound/dsh-task-board
 | Call | What you get |
 |:--|:--|
 | `task_board(what=list)` *(default)* | One table of every card, most recently changed first, plus a summary line |
+| `task_board(what=list, filter=…)` | Just one pile: `todo` not started / `doing` running / `done` / `stuck` (since v0.3.0) |
 | `task_board(what=detail, name=…)` | One card: goal, status, first 20 lines of its report, unchecked acceptance items |
 | `task_board(what=stale)` | Cards untouched for `staleDays` with no report — the "written, never run" pile |
 | `task_board(what=template)` | A ready-to-save card skeleton — start here when the board is empty |
+
+"Who's stuck?" → `task_board(what=list, filter=stuck)`. "What hasn't moved?" → `filter=todo`. A filtered table is marked `（筛选：…）` and its summary line counts only the cards shown.
+
+How statuses land in a pile (stuck is checked first, then done, then not started; everything else is running):
+
+| Pile | Status line contains | Also accepted as a filter |
+|---|---|---|
+| Stuck | `卡住` `阻塞` `block` | `stuck` `blocked` |
+| Done | `做完` `完成` `待核对` `done` `merged` | `done` `完成` |
+| Not started | `未开工` | `todo` `pending` |
+| Running | anything else | `doing` `running` |
 
 ## ⌨️ Slash commands
 
@@ -51,7 +65,18 @@ Executed host-side — **no model messages, no tokens burned**:
 
 | Command | What it does |
 |---|---|
-| `/board [list\|stale\|detail\|template] [card]` | Runs `task_board`, defaults to `list` |
+| `/board [list\|stale\|detail\|template] [filter\|days\|card]` | Runs `task_board`, defaults to `list` |
+
+```text
+/board                  every card
+/board list done        only the finished ones (todo / doing / done / stuck)
+/board list stuck       who's stuck
+/board stale 7          untouched for 7+ days with no report
+/board detail <card>    one card (the name may contain spaces)
+/board help             usage
+```
+
+An unknown filter gets a "valid filters: …" hint instead of an empty table.
 
 > On headless hosts without a `commands` service the command is skipped quietly —
 > the `task_board` tool itself is unaffected.
@@ -115,6 +140,15 @@ saved into a card file as-is.
 
 Missing cards folder? You get the list of paths it tried plus how to fix the config —
 never a stack trace. An invalid `filePattern` regex gets the same treatment.
+
+## ✅ Compatible DSH versions
+
+Tested on **0.2.2-rc.5** and **0.4.0-rc.1**. The package declares `engines.dsh: ">=0.2.2-rc.1 <0.5.0-0"` —
+since 0.4 the launcher gates plugins on that range and simply does not load a plugin outside it.
+
+What v0.3.0 changed for 0.4 (all of it also works on 0.2.2): honors the host's cancellation signal
+(`exec.signal` / `invocation.signal`); tool cards get a title ("任务看板 · 做完" and the like);
+`list` gains status filters (the `filter` argument and `/board list <filter>`).
 
 ## 📄 License
 

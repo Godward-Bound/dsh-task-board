@@ -1,18 +1,26 @@
 {
     "name":  "dsh-task-board",
-    "version":  "0.2.1",
+    "version":  "0.3.0",
     "type":  "module",
     "exports":  {
                     ".":  "./index.js",
                     "./locale/*.json":  "./locale/*.json"
                 },
+    "peerDependencies":  {
+                             "@deepseek-ai/schemastery":  ">=3.18.1"
+                         },
+    "peerDependenciesMeta":  {
+                                 "@deepseek-ai/schemastery":  {
+                                                                  "optional":  true
+                                                              }
+                             },
     "dsh":  {
                 "bundle":  {
                                "patch":  "./cordis.patch.yml"
                            }
             },
     "license":  "MIT",
-    "description":  "Task board for DSH: one call lists every task card in the workspace - which never started, which is running, which finished, which is stuck. Read-only, zero dependencies.",
+    "description":  "Task board for DSH: one call lists every task card in the workspace - which never started, which is running, which finished, which is stuck - with status filters. Read-only, zero dependencies, cross-platform.",
     "repository":  {
                        "type":  "git",
                        "url":  "git+https://github.com/Godward-Bound/dsh-task-board.git"
@@ -23,10 +31,12 @@
                      "deepseek-harness",
                      "task-board",
                      "kanban",
-                     "markdown"
+                     "markdown",
+                     "status-filter"
                  ],
     "engines":  {
-                    "node":  ">=18.15.0"
+                    "node":  ">=18.15.0",
+                    "dsh":  ">=0.2.2-rc.1 <0.5.0-0"
                 },
     "files":  [
                   "index.js",

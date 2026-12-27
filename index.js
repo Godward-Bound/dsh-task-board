@@ -2,7 +2,7 @@
  * dsh-task-board —— 任务卡看板
  *
  * 一条调用列出卡目录（Config.cardsDir，默认 `tasks/`）下所有任务卡的状态：
- * 哪张没开工、哪张在跑、哪张做完、哪张卡住。
+ * 哪张没开工、哪张在跑、哪张做完、哪张卡住。可以按状态筛（v0.3.0：list 带筛选）。
  *
  * 边界：
  *   · 只读。不改任何卡、不写任何文件。
@@ -11,12 +11,17 @@
  *       1. 卡里 `> 状态：` 行 → 照抄（事实）
  *       2. 没状态行但报告文件在 → `有报告，待核对`（推断，渲染加 `?`）
  *       3. 都没有 → `未开工`（推断，渲染加 `?`）
+ *   · 四个桶（classify）：未开工 / 在跑 / 做完（含「待核对」）/ 卡住（卡住、阻塞、block）
+ *
+ * 适配：DSH 0.2.2-rc.5 与 0.4.0-rc.1 实测。用到的宿主接口在两版里形状一致：
+ *   tools.register、commands.register、agent/created · agent/disposed、systemPrompt.context。
+ *   0.4 起启动器按 package.json 的 engines.dsh 拦截不兼容插件，范围写在那里。
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join, basename } from 'node:path'
-import { homedir } from 'node:os'
 import { registerBoardCommand } from './lib/command.js'
+import { loadSchemastery } from './lib/schemastery.js'
 
 export const name = 'dsh-task-board'
 
@@ -38,34 +43,9 @@ const DEFAULTS = {
   autoInjectOrder: 900,
 }
 
-/**
- * 宿主共享包加载兜底（schemastery 住在宿主 app 的 node_modules，
- * 从插件目录 bare import 可能 ERR_MODULE_NOT_FOUND —— 跟 dsh-yubagu 同款策略）。
- */
-async function loadSchemastery() {
-  const roots = []
-  try {
-    const exe = process.execPath.replace(/\\/g, '/')
-    const dir = exe.slice(0, exe.lastIndexOf('/'))
-    roots.push(`${dir}/resources/app/dsh/node_modules`, `${dir}/node_modules`)
-  } catch { /* 推断失败就跳过 */ }
-  try { roots.push(`${homedir().replace(/\\/g, '/')}/AppData/Local/Programs/DeepSeek Harness/resources/app/dsh/node_modules`) } catch { /* 同上 */ }
-  try { roots.push(`${homedir().replace(/\\/g, '/')}/.dsh/profiles/desktop/node_modules`) } catch { /* 同上 */ }
-  for (const root of roots) {
-    for (const entry of ['lib/index.mjs', 'lib/index.cjs']) {
-      const abs = `${root}/@deepseek-ai/schemastery/${entry}`
-      try {
-        if (!existsSync(abs.replace(/\//g, '\\'))) continue
-        const mod = await import('file:///' + abs.split('/').map(encodeURIComponent).join('/').replace(/%3A/gi, ':'))
-        const z = mod?.default ?? mod
-        if (typeof z?.object === 'function') return z
-      } catch { /* 试下一个候选 */ }
-    }
-  }
-  return null
-}
+/** Config 的 schemastery（宿主共享包，兜底加载见 lib/schemastery.js）。 */
+const { z, from: SCHEMA_FROM, tries: SCHEMA_TRIES } = await loadSchemastery()
 
-const z = await loadSchemastery()
 export const Config = z
   ? z.object({
       workspaceRoot: z.string().default(DEFAULTS.workspaceRoot),
@@ -78,7 +58,53 @@ export const Config = z
     })
   : undefined
 
+/* ───────────────────────── 状态分桶与筛选 ───────────────────────── */
+
+/** 四个桶的中文名，也是筛选时认的中文写法。 */
+export const BUCKETS = ['未开工', '在跑', '做完', '卡住']
+
+/** 状态文本 → 桶。顺序即优先级：先看卡住，再看做完，再看未开工，其余都算在跑。 */
+export function classify(status) {
+  const st = String(status ?? '')
+  if (/卡住|阻塞|block/i.test(st)) return '卡住'
+  if (/做完|完成|待核对|done|merged/i.test(st)) return '做完'
+  if (/未开工/.test(st)) return '未开工'
+  return '在跑'
+}
+
+/** 筛选词 → 桶（大小写不敏感）。all 与空都表示不筛。 */
+const FILTERS = [
+  ['all', 'all'], ['*', 'all'], ['全部', 'all'], ['所有', 'all'],
+  ['未开工', '未开工'], ['todo', '未开工'], ['pending', '未开工'], ['not_started', '未开工'],
+  ['在跑', '在跑'], ['doing', '在跑'], ['running', '在跑'], ['in_progress', '在跑'],
+  ['做完', '做完'], ['完成', '做完'], ['done', '做完'],
+  ['卡住', '卡住'], ['stuck', '卡住'], ['blocked', '卡住'],
+]
+
+/** 解析筛选词。合法 → 桶或 'all'；非法 → null（调用方报错并列出可选项）。 */
+export function resolveFilter(input) {
+  const q = String(input ?? '').trim().toLowerCase()
+  if (!q) return 'all'
+  const hit = FILTERS.find(([key]) => key.toLowerCase() === q)
+  return hit ? hit[1] : null
+}
+
+const FILTER_HINT = 'all（全部）/ 未开工 / 在跑 / 做完 / 卡住（也认 todo、doing、done、stuck）'
+
 /* ───────────────────────── 纯逻辑（_internals 供外部单测） ───────────────────────── */
+
+/** 取消时抛给宿主的原因：优先 signal.reason，否则标准 AbortError（DSH 0.4 契约）。 */
+function abortError(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) return reason
+  const e = new Error('The operation was aborted')
+  e.name = 'AbortError'
+  return e
+}
+
+const throwIfAborted = (signal) => {
+  if (signal?.aborted) throw abortError(signal)
+}
 
 /** 显示宽度：CJK/全角算 2，其它算 1。对齐表格够用。 */
 function charWidth(ch) {
@@ -255,6 +281,7 @@ function readCard(file, cardsDir, cfg) {
     file,
     name: file.replace(/^_任务卡-/, '').replace(/\.md$/, ''),
     status,
+    bucket: classify(status),
     inferred,
     reportRel,
     reportAbs,
@@ -286,7 +313,7 @@ function fmtTime(d) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-function renderList(cards) {
+function renderList(cards, filter = 'all') {
   if (!cards.length) return '卡目录里没有匹配 filePattern 的卡。想要一张能直接落盘的卡骨架：what=template。'
   const wName = Math.min(Math.max(displayWidth('卡名'), ...cards.map((c) => displayWidth(c.name))), 44)
   const wStatus = Math.min(Math.max(displayWidth('状态'), ...cards.map((c) => displayWidth(truncW(c.status + (c.inferred ? '?' : ''), 28)))), 28)
@@ -298,13 +325,14 @@ function renderList(cards) {
     return `${padEndW(name, wName)}  ${padEndW(st, wStatus)}  ${fmtTime(c.mtime)}   ${report}`
   })
   const withReport = cards.filter((c) => c.reportExists).length
-  const notStarted = cards.filter((c) => c.status === '未开工').length
-  return [header, ...rows, '', `共 ${cards.length} 张卡 · 有报告 ${withReport} · 未开工 ${notStarted}`].join('\n')
+  const notStarted = cards.filter((c) => c.bucket === '未开工').length
+  const scope = filter === 'all' ? '' : `（筛选：${filter}）`
+  return [header, ...rows, '', `共 ${cards.length} 张卡${scope} · 有报告 ${withReport} · 未开工 ${notStarted}`].join('\n')
 }
 
 function renderDetail(card, cfg) {
   const st = card.status + (card.inferred ? '?' : '')
-  const parts = [`卡：${card.name}`, `状态：${st}`]
+  const parts = [`卡：${card.name}`, `状态：${st}（桶：${card.bucket}）`]
   const goal = goalOf(card.lines)
   if (goal) parts.push(`目标：${goal}`)
 
@@ -358,7 +386,7 @@ function cardTemplate(cfg) {
     '> 状态：未开工',
     '',
     '> 文件名约定：`_任务卡-<名字>.md`，放进卡目录（当前 Config.cardsDir = `' + dir + '`）。',
-    '> 状态行写法：`> 状态：未开工` / `> 状态：在跑` / `> 状态：做完，见 _reports/xxx.md`。',
+    '> 状态行写法：`> 状态：未开工` / `> 状态：在跑` / `> 状态：做完，见 _reports/xxx.md` / `> 状态：卡住，原因…`。',
     '',
     '## 0 一句话目标',
     '',
@@ -376,11 +404,24 @@ function cardTemplate(cfg) {
 }
 
 /** 工具与 /board 命令共用的同一条实现路径（one operation, two callers）。
+ *  what=list 时 arg 是筛选词（未开工/在跑/做完/卡住/all，默认 all）；
+ *  what=stale 时 arg 是天数线（不填用 Config.staleDays）；what=detail 时 arg 是卡名。
  *  返回 { report, isError }：isError=true 的 report 是引导/错误文本，
  *  命令层据此转 kind:'error'；工具层忽略它、照旧把文本当 report 返回。 */
-export function runBoard(cfg, what, name) {
+export function runBoard(cfg, what, arg, opts = {}) {
+  throwIfAborted(opts.signal)
   what = String(what ?? 'list')
   if (what === 'template') return { report: cardTemplate(cfg), isError: false }
+  if (what === 'list') {
+    const filter = resolveFilter(arg)
+    if (filter === null) return { report: `不认识的筛选词「${String(arg ?? '').trim()}」。可用：${FILTER_HINT}`, isError: true }
+    arg = filter
+  }
+  if (what === 'stale' && arg != null && String(arg).trim() !== '') {
+    const days = Number(String(arg).trim())
+    if (!Number.isFinite(days) || days <= 0) return { report: `stale 的天数要是正整数，收到「${String(arg).trim()}」`, isError: true }
+    arg = days
+  }
   const { dir, tried } = resolveCardsDir(cfg)
   if (!dir) {
     return {
@@ -398,21 +439,26 @@ export function runBoard(cfg, what, name) {
     return { report: `扫卡目录失败：${e?.message ?? e}`, isError: true }
   }
   if (what === 'detail') {
-    const { card, error } = findCard(cards, name)
+    const { card, error } = findCard(cards, arg)
     if (error) return { report: error, isError: true }
     return { report: capBytes(renderDetail(card, cfg)), isError: false }
   }
   if (what === 'stale') {
-    const days = Number(cfg.staleDays) > 0 ? Number(cfg.staleDays) : DEFAULTS.staleDays
+    const days = typeof arg === 'number' ? arg : (Number(cfg.staleDays) > 0 ? Number(cfg.staleDays) : DEFAULTS.staleDays)
     return { report: capBytes(renderStale(cards, days)), isError: false }
   }
-  return { report: capBytes(renderList(cards)), isError: false }
+  if (what !== 'list') {
+    return { report: `不认识的 what「${what}」。可用：list / detail / stale / template。`, isError: true }
+  }
+  const shown = arg === 'all' ? cards : cards.filter((c) => c.bucket === arg)
+  return { report: capBytes(renderList(shown, arg)), isError: false }
 }
 
 export const _internals = {
   charWidth, displayWidth, padEndW, truncW, capBytes, resolveCardsDir,
   sectionOf, firstMdPath, resolveReport, statusLineOf, goalOf, uncheckedOf,
   readCard, listCards, renderList, renderDetail, renderStale, findCard, fmtTime, cardTemplate,
+  classify, resolveFilter,
 }
 
 /* ───────────────────────── 开场注入与常驻提示 ───────────────────────── */
@@ -425,17 +471,11 @@ function buildStartupSnapshot(cfg) {
     if (!dir) return ''
     const cards = listCards(dir, cfg)
     if (!cards.length) return ''
-    let notStarted = 0, running = 0, done = 0, stuck = 0
-    for (const c of cards) {
-      const st = String(c.status ?? '')
-      if (/卡住|阻塞|block/i.test(st)) stuck += 1
-      else if (/做完|完成|待核对|done|merged/i.test(st)) done += 1
-      else if (/未开工/.test(st)) notStarted += 1
-      else running += 1
-    }
+    const count = { 未开工: 0, 在跑: 0, 做完: 0, 卡住: 0 }
+    for (const c of cards) count[c.bucket] += 1
     return [
-      `【任务看板】共 ${cards.length} 张卡：未开工 ${notStarted} · 在跑 ${running} · 做完 ${done} · 卡住 ${stuck}`,
-      '要端口明细打 /env，要看板打 /board。',
+      `【任务看板】共 ${cards.length} 张卡：未开工 ${count['未开工']} · 在跑 ${count['在跑']} · 做完 ${count['做完']} · 卡住 ${count['卡住']}`,
+      '要看板打 /board（/board list 做完 只看做完的；/board list 卡住 只看卡住的）。',
     ].join('\n')
   } catch { /* 组装期任何异常都返回空，绝不让注入毁掉请求 */ }
   return ''
@@ -496,10 +536,16 @@ function watchAgentsForInjection(root, { cfg, log, buildSnapshot }) {
 
 /* ───────────────────────── 插件入口 ───────────────────────── */
 
+const WHAT_LABEL = { list: '全部', detail: '单卡', stale: '搁置', template: '卡骨架' }
+/** 工具 filter 枚举 → 中文（卡片标题用）。 */
+const FILTER_LABEL = { all: '全部', todo: '未开工', doing: '在跑', done: '做完', stuck: '卡住' }
+
 export function apply(ctx, config = {}) {
   const cfg = { ...DEFAULTS, ...(config || {}) }
   const disposers = []
   const log = (m) => { try { console.log(`[task-board] ${m}`) } catch { /* 日志失败不影响功能 */ } }
+  if (z) log(`schemastery 已加载（${SCHEMA_FROM}）`)
+  else log(`schemastery 没找到，Config 面板不可用（走 patch config，功能不降级）：${SCHEMA_TRIES.slice(-2).join('；')}`)
   try {
     ctx.inject(['tools'], (inner) => {
       try {
@@ -507,7 +553,7 @@ export function apply(ctx, config = {}) {
           name: 'task_board',
           description:
             '看工作区任务卡看板：哪张没开工、哪张在跑、哪张做完、哪张卡住。'
-            + 'what=list（默认）全量一张表；what=detail 传 name 看单张卡的目标、状态、报告开头和没打勾的验收项；'
+            + 'what=list（默认）一张表，可带 filter 按状态筛；what=detail 传 name 看单张卡的目标、状态、报告开头和没打勾的验收项；'
             + 'what=stale 列超过 staleDays 天没动、又没报告的卡（「写完了没人跑」）；'
             + 'what=template 输出一张可直接落盘的卡骨架（空看板时从这里开始）。只读，不改卡。',
           parameters: {
@@ -522,6 +568,11 @@ export function apply(ctx, config = {}) {
                 type: 'string',
                 description: 'what=detail 时要看的卡名（文件名去掉 _任务卡- 前缀和 .md 后缀）。',
               },
+              filter: {
+                type: 'string',
+                enum: ['all', 'todo', 'doing', 'done', 'stuck'],
+                description: 'what=list 时按状态筛：todo 未开工 / doing 在跑 / done 做完（含待核对）/ stuck 卡住；默认 all。看「哪些没做完」用 todo，「谁卡住了」用 stuck。',
+              },
             },
             required: [],
           },
@@ -534,15 +585,27 @@ export function apply(ctx, config = {}) {
             },
             render: (_args, value) => [{ type: 'text', text: String(value?.report ?? '') }],
           },
+          // 工具卡片的待处理态标题（宿主本地呈现；不进模型）
+          presentCall: (args) => ({
+            card: 'generic',
+            title: args?.what === 'detail' && args?.name
+              ? `任务看板 · ${String(args.name).slice(0, 40)}`
+              : args?.what === 'list' || args?.what == null
+                ? `任务看板 · ${FILTER_LABEL[args?.filter] ?? FILTER_LABEL.all}`
+                : `任务看板 · ${WHAT_LABEL[args?.what] ?? WHAT_LABEL.list}`,
+            kind: 'read',
+          }),
           // 与 /board 命令共用 runBoard（one operation, two callers）；isError 只给命令层用
-          execute: async (args) => {
-            const r = runBoard(cfg, String(args?.what ?? 'list'), args?.name)
+          execute: async (args, exec) => {
+            const what = String(args?.what ?? 'list')
+            const arg = what === 'detail' ? args?.name : what === 'list' ? args?.filter : undefined
+            const r = runBoard(cfg, what, arg, { signal: exec?.signal })
             return { report: r.report }
           },
         })
       } catch (e) { log(`工具注册失败：${e?.message ?? e}`) }
     })
-    const cmd = registerBoardCommand(ctx, { runBoard: (what, name) => runBoard(cfg, what, name), log })
+    const cmd = registerBoardCommand(ctx, { runBoard: (what, arg, opts) => runBoard(cfg, what, arg, opts), log })
     if (cmd) disposers.push(cmd)
     else log('没注册命令：宿主没有 commands 服务')
     const watch = watchAgentsForInjection(ctx, { cfg, log, buildSnapshot: () => buildStartupSnapshot(cfg) })
